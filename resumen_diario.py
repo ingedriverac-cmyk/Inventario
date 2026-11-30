@@ -196,6 +196,12 @@ def enviar_twilio(r, destino, http):
 
 
 # ---------------------------------------------------------------- varios destinatarios
+def enmascarar_correo(c):
+    """ana.perez@empresa.com -> a***@empresa.com (para no mostrar direcciones completas en los registros)."""
+    usuario, _, dominio = str(c).partition("@")
+    return (usuario[:1] + "***@" + dominio) if dominio else str(c)[:1] + "***"
+
+
 def lista_valores(texto):
     """Separa por coma, punto y coma o salto de línea y quita repetidos."""
     vistos, res = set(), []
@@ -297,18 +303,29 @@ def enviar_correos(r, destinos, config=None):
             for dest in destinos:
                 try:
                     srv.send_message(construir_correo(r, remitente, dest))
-                    print(f"Correo a {dest}: enviado")
+                    print(f"Correo a {enmascarar_correo(dest)}: enviado")
                 except Exception as e:
-                    errores.append(f"Correo a {dest}: {type(e).__name__}: {e}")
+                    errores.append(f"Correo a {enmascarar_correo(dest)}: {type(e).__name__}: {str(e)[:150]}")
     except Exception as e:
         errores.append(f"Correo (conexión): {type(e).__name__}: {e}")
     return errores
 
 
 # ---------------------------------------------------------------- base de datos
+def validar_url_bd(url):
+    """Quita comillas y espacios y avisa con claridad si no es una cadena de conexión de base de datos."""
+    u = str(url).strip().strip("\"'").strip()
+    if not u.startswith(("postgresql://", "postgres://", "postgresql+psycopg2://", "sqlite:")):
+        inicio = u.split("://")[0] + "://" if "://" in u else "(sin «://»)"
+        sys.exit("ERROR: DATABASE_URL no es una cadena de conexión de Neon: empieza con " + inicio + " y debe empezar con postgresql://\n"
+                 "En Neon abre tu proyecto, presiona el botón Connect, elige tu base y copia la cadena completa "
+                 "(también la puedes copiar de los Secrets de tu app en Streamlit Cloud).")
+    return u
+
+
 def leer_datos(url):
     from sqlalchemy import create_engine, text
-    u = url.strip()
+    u = validar_url_bd(url)
     for pref in ("postgresql://", "postgres://"):
         if u.startswith(pref):
             u = "postgresql+psycopg2://" + u[len(pref):]
@@ -332,7 +349,7 @@ def main():
     args = ap.parse_args()
     url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
-        sys.exit("ERROR: falta DATABASE_URL.")
+        sys.exit("ERROR: falta el secreto DATABASE_URL (o está vacío).")
     if args.fecha:
         fecha = datetime.strptime(args.fecha, "%Y-%m-%d").date()
     else:
@@ -341,9 +358,6 @@ def main():
     df, ref = leer_datos(url)
     r = calcular_resumen(df, fecha, ref)
     print(texto_libre(r))
-    if r["programadas"] == 0 and os.environ.get("SALTAR_SIN_SERVICIOS", "true").lower() != "false":
-        print("\nNo hubo servicios programados ese día: no se envía mensaje.")
-        return
     destinos_wa = lista_valores(os.environ.get("WHATSAPP_DESTINO", ""))
     destinos_mail = lista_valores(os.environ.get("EMAIL_DESTINOS", ""))
     if args.probar:
@@ -351,8 +365,15 @@ def main():
         with open("resumen_preview.html", "w", encoding="utf-8") as f:
             f.write(html_correo(r))
         print("Vista previa del correo guardada en resumen_preview.html")
-        print(f"Destinos configurados: {len(destinos_wa)} de WhatsApp, {len(destinos_mail)} de correo.")
+        print(f"Destinos de correo configurados: {len(destinos_mail)}" + (": " + ", ".join(enmascarar_correo(c) for c in destinos_mail) if destinos_mail else " (el secreto EMAIL_DESTINOS está vacío o no existe)"))
+        if destinos_wa:
+            print(f"Destinos de WhatsApp configurados: {len(destinos_wa)}")
+        if r["programadas"] == 0:
+            print("Ese día no hubo servicios programados: en un envío real no se mandaría nada.")
         print("\n(Modo prueba: no se envió nada.)")
+        return
+    if r["programadas"] == 0 and os.environ.get("SALTAR_SIN_SERVICIOS", "true").lower() != "false":
+        print("\nNo hubo servicios programados ese día: no se envía mensaje.")
         return
     if not destinos_wa and not destinos_mail:
         sys.exit("ERROR: no hay destinos. Configura WHATSAPP_DESTINO y/o EMAIL_DESTINOS.")
