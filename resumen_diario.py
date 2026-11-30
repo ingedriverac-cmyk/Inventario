@@ -283,31 +283,80 @@ def construir_correo(r, remitente, destinatario):
     return msg
 
 
+def modo_seguridad(puerto, texto=""):
+    """starttls (puerto 587), ssl (puerto 465) o ninguna. Si no se indica, se deduce del puerto."""
+    t = str(texto or "").strip().lower()
+    if t in ("starttls", "ssl", "ninguna"):
+        return t
+    return "ssl" if int(puerto) == 465 else "starttls"
+
+
+def _conectar_smtp(host, puerto, modo, usuario, clave):
+    """Abre la conexión y devuelve (servidor, etapa_en_la_que_falló_o_None)."""
+    etapa = "conectando con el servidor"
+    srv = None
+    try:
+        srv = smtplib.SMTP_SSL(host, puerto, timeout=30, context=ssl.create_default_context()) if modo == "ssl" else smtplib.SMTP(host, puerto, timeout=30)
+        if modo == "starttls":
+            etapa = "activando el cifrado (STARTTLS)"
+            srv.starttls(context=ssl.create_default_context())
+        if usuario:
+            etapa = "iniciando sesión (usuario y contraseña)"
+            srv.login(usuario, clave)
+        return srv, None
+    except Exception as e:
+        if srv is not None:
+            try:
+                srv.close()
+            except Exception:
+                pass
+        raise _ErrorSMTP(etapa, e)
+
+
+class _ErrorSMTP(Exception):
+    def __init__(self, etapa, original):
+        super().__init__(f"{etapa}: {type(original).__name__}: {str(original)[:150]}")
+        self.etapa, self.original = etapa, original
+
+
 def enviar_correos(r, destinos, config=None):
-    """Un correo por destinatario (nadie ve las direcciones de los demás). Devuelve la lista de errores."""
+    """Un correo por destinatario (nadie ve las direcciones de los demás). Devuelve la lista de errores.
+    Si el cifrado configurado no funciona (p. ej. STARTTLS en el puerto 465), prueba el otro modo."""
     c = config or os.environ
-    host, puerto = c.get("SMTP_HOST", "").strip(), int(c.get("SMTP_PORT", "587") or 587)
+    host = c.get("SMTP_HOST", "").strip()
+    puerto = int(str(c.get("SMTP_PORT", "587") or "587").strip())
     usuario, clave = c.get("SMTP_USER", "").strip(), c.get("SMTP_PASSWORD", "")
     remitente = c.get("EMAIL_REMITENTE", "").strip() or usuario
-    seguridad = (c.get("SMTP_SEGURIDAD", "starttls") or "starttls").strip().lower()
+    modo = modo_seguridad(puerto, c.get("SMTP_SEGURIDAD", ""))
     if not host or not remitente:
         return ["Correo: faltan SMTP_HOST y SMTP_USER (o EMAIL_REMITENTE)."]
+    intentos = [modo] + ([m for m in ("ssl", "starttls") if m != modo] if modo != "ninguna" else [])
+    srv, fallos = None, []
+    for m in intentos:
+        try:
+            srv, _ = _conectar_smtp(host, puerto, m, usuario, clave)
+            if fallos:
+                print(f"Se conectó usando el modo «{m}» (el modo «{intentos[0]}» no funcionó).")
+            break
+        except _ErrorSMTP as e:
+            fallos.append(f"modo {m}: {e}")
+            if isinstance(e.original, smtplib.SMTPAuthenticationError):
+                break   # el usuario o la contraseña son incorrectos: otro modo no lo arregla
+    if srv is None:
+        return [f"Correo (conexión a {host}:{puerto}): " + " | ".join(fallos)]
     errores = []
     try:
-        srv = smtplib.SMTP_SSL(host, puerto, timeout=30, context=ssl.create_default_context()) if seguridad == "ssl" else smtplib.SMTP(host, puerto, timeout=30)
-        with srv:
-            if seguridad == "starttls":
-                srv.starttls(context=ssl.create_default_context())
-            if usuario:
-                srv.login(usuario, clave)
-            for dest in destinos:
-                try:
-                    srv.send_message(construir_correo(r, remitente, dest))
-                    print(f"Correo a {enmascarar_correo(dest)}: enviado")
-                except Exception as e:
-                    errores.append(f"Correo a {enmascarar_correo(dest)}: {type(e).__name__}: {str(e)[:150]}")
-    except Exception as e:
-        errores.append(f"Correo (conexión): {type(e).__name__}: {e}")
+        for dest in destinos:
+            try:
+                srv.send_message(construir_correo(r, remitente, dest))
+                print(f"Correo a {enmascarar_correo(dest)}: enviado")
+            except Exception as e:
+                errores.append(f"Correo a {enmascarar_correo(dest)} (enviando): {type(e).__name__}: {str(e)[:150]}")
+    finally:
+        try:
+            srv.quit()
+        except Exception:
+            pass
     return errores
 
 
