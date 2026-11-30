@@ -283,6 +283,12 @@ def construir_correo(r, remitente, destinatario):
     return msg
 
 
+def limpiar_clave(clave):
+    """Quita espacios y saltos de línea pegados por error; las contraseñas de aplicación de Google se muestran como «abcd efgh ijkl mnop»."""
+    c = str(clave or "").strip()
+    return c.replace(" ", "") if re.fullmatch(r"[A-Za-z]{4}( [A-Za-z]{4}){3}", c) else c
+
+
 def modo_seguridad(puerto, texto=""):
     """starttls (puerto 587), ssl (puerto 465) o ninguna. Si no se indica, se deduce del puerto."""
     t = str(texto or "").strip().lower()
@@ -291,7 +297,7 @@ def modo_seguridad(puerto, texto=""):
     return "ssl" if int(puerto) == 465 else "starttls"
 
 
-def _conectar_smtp(host, puerto, modo, usuario, clave):
+def _conectar_smtp(host, puerto, modo, usuario, clave):  # noqa: C901
     """Abre la conexión y devuelve (servidor, etapa_en_la_que_falló_o_None)."""
     etapa = "conectando con el servidor"
     srv = None
@@ -302,6 +308,7 @@ def _conectar_smtp(host, puerto, modo, usuario, clave):
             srv.starttls(context=ssl.create_default_context())
         if usuario:
             etapa = "iniciando sesión (usuario y contraseña)"
+            srv.ehlo_or_helo_if_needed()
             srv.login(usuario, clave)
         return srv, None
     except Exception as e:
@@ -310,12 +317,18 @@ def _conectar_smtp(host, puerto, modo, usuario, clave):
                 srv.close()
             except Exception:
                 pass
-        raise _ErrorSMTP(etapa, e)
+        extra = ""
+        if etapa.startswith("iniciando sesión"):
+            anuncia = (getattr(srv, "esmtp_features", {}) or {}).get("auth", "ninguna") if srv is not None else "?"
+            extra = (f" [diagnóstico: el servidor anuncia autenticación «{anuncia}»; usuario con @: {'sí' if '@' in usuario else 'NO'}; "
+                     f"dominio del usuario: {usuario.split('@')[-1] if '@' in usuario else '-'}; contraseña de {len(clave)} caracteres"
+                     f"{' con espacios' if ' ' in clave else ''}]")
+        raise _ErrorSMTP(etapa, e, extra)
 
 
 class _ErrorSMTP(Exception):
-    def __init__(self, etapa, original):
-        super().__init__(f"{etapa}: {type(original).__name__}: {str(original)[:150]}")
+    def __init__(self, etapa, original, extra=""):
+        super().__init__(f"{etapa}: {type(original).__name__}: {str(original)[:150]}{extra}")
         self.etapa, self.original = etapa, original
 
 
@@ -325,7 +338,7 @@ def enviar_correos(r, destinos, config=None):
     c = config or os.environ
     host = c.get("SMTP_HOST", "").strip()
     puerto = int(str(c.get("SMTP_PORT", "587") or "587").strip())
-    usuario, clave = c.get("SMTP_USER", "").strip(), c.get("SMTP_PASSWORD", "")
+    usuario, clave = c.get("SMTP_USER", "").strip(), limpiar_clave(c.get("SMTP_PASSWORD", ""))
     remitente = c.get("EMAIL_REMITENTE", "").strip() or usuario
     modo = modo_seguridad(puerto, c.get("SMTP_SEGURIDAD", ""))
     if not host or not remitente:
