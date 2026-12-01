@@ -1,47 +1,71 @@
 #!/usr/bin/env python3
-"""Resumen diario por WhatsApp de entregas y levantamientos (app de Comodatos).
+"""Resumen diario por correo de entregas y levantamientos del canal Tradicional (app de Comodatos).
 
-Lee la tabla de solicitudes de la base PostgreSQL (Neon), calcula el resumen del día con las mismas reglas de la app
-y lo envía por WhatsApp (API de Meta o Twilio) a uno o varios números, y por correo a una o varias direcciones.
+Lee la tabla de solicitudes de la base PostgreSQL (Neon), calcula el resumen del día y del mes con las mismas
+reglas de la app y lo envía por correo. SOLO incluye datos del canal indicado (por defecto Tradicional).
 
 Uso:
     python resumen_diario.py                    # resumen de hoy (hora de Cancún) y envío
-    python resumen_diario.py --probar           # solo muestra el mensaje, no envía nada
+    python resumen_diario.py --probar           # solo muestra el resumen y guarda resumen_preview.html
     python resumen_diario.py --fecha 2026-11-26 # resumen de otro día
 
 Variables de entorno:
     DATABASE_URL        cadena de conexión de Neon
-    WHATSAPP_PROVIDER   meta (por defecto) o twilio
-    WHATSAPP_DESTINO    números que reciben el resumen, separados por coma (10 dígitos o con lada): 9981234567,9987654321
-    EMAIL_DESTINOS      correos que reciben el resumen, separados por coma: ana@empresa.com,luis@empresa.com
-    Correo: SMTP_HOST, SMTP_PORT (587), SMTP_USER, SMTP_PASSWORD, EMAIL_REMITENTE (por defecto SMTP_USER),
-            SMTP_SEGURIDAD (starttls por defecto; ssl o ninguna)
-    Si solo configuras un medio (WhatsApp o correo), se envía solo por ese.
-    Meta:   WHATSAPP_TOKEN, WHATSAPP_PHONE_ID, WHATSAPP_PLANTILLA (por defecto resumen_diario_comodatos), WHATSAPP_IDIOMA (es_MX)
-    Twilio: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM (whatsapp:+14155238886),
-            TWILIO_CONTENT_SID (opcional: plantilla aprobada; sin ella se envía texto libre)
-    SALTAR_SIN_SERVICIOS  true (por defecto): si ese día no hubo servicios programados, no se envía nada
+    EMAIL_DESTINOS      correos que reciben el resumen, separados por coma
+    SMTP_HOST, SMTP_PORT (587), SMTP_USER, SMTP_PASSWORD, EMAIL_REMITENTE (por defecto SMTP_USER),
+    SMTP_SEGURIDAD      starttls (puerto 587), ssl (puerto 465) o ninguna; si no se indica, se deduce del puerto
+    CANAL               canal del resumen (por defecto Tradicional)
+    SALTAR_SIN_SERVICIOS  true (por defecto): si ese día el canal no tuvo servicios programados, no se envía nada
 """
 import argparse
 import html as _html
-import json
 import os
 import re
 import smtplib
 import ssl
 import sys
-from email.message import EmailMessage
+import unicodedata
+from collections import Counter
 from datetime import date, datetime, timedelta
+from email.message import EmailMessage
 
 import pandas as pd
 
 # Mismas reglas que la app
 STATUS_COMPLETADO = ["entregado", "transferido", "realizado", "levantado"]
-REFERENCIA_CATORCENA_DEFECTO = date(2025, 12, 31)   # un miércoles
 DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+MAX_FILAS_TABLA = 15
 
 
-# ---------------------------------------------------------------- datos
+# ---------------------------------------------------------------- utilidades de texto
+def _clave(v):
+    """Para comparar sin importar mayúsculas, acentos ni espacios de más."""
+    t = unicodedata.normalize("NFKD", str(v))
+    t = "".join(ch for ch in t if not unicodedata.combining(ch)).casefold()
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _limpio(v):
+    t = re.sub(r"\s+", " ", str(v)).strip()
+    return "" if t.lower() in ("nan", "none", "nat") else t
+
+
+def _unificar_nombres(serie):
+    """Un solo nombre por persona aunque lo hayan escrito con otras mayúsculas, acentos o espacios."""
+    vals = serie.fillna("").astype(str).map(_limpio)
+    cont = {}
+    for nombre, veces in vals[vals != ""].value_counts().items():
+        cont.setdefault(_clave(nombre), Counter())[nombre] += int(veces)
+
+    def orden(kv):
+        nom, veces = kv
+        mixto = nom != nom.upper() and nom != nom.lower()
+        return (-mixto, -veces, -int(any(ord(ch) > 127 for ch in nom)), -len(nom), nom)
+    mejor = {k: sorted(c.items(), key=orden)[0][0] for k, c in cont.items()}
+    return vals.map(lambda v: mejor.get(_clave(v), v) if v else "")
+
+
 def _fechas(serie):
     t = serie.astype(str).str.strip().str[:10]
     f = pd.to_datetime(t, errors="coerce", format="%Y-%m-%d")
@@ -54,6 +78,12 @@ def _fechas(serie):
     return f
 
 
+def _anio(v):
+    t = _limpio(v)
+    return t[:-2] if re.fullmatch(r"\d{4}\.0", t) else t
+
+
+# ---------------------------------------------------------------- cálculo
 def _clasificar(df):
     d = df.copy()
     d["_f"] = _fechas(d["Fecha_Entregado"])
@@ -68,59 +98,70 @@ def _clasificar(df):
     return d
 
 
-def inicio_catorcena(fecha, ref):
-    ref = ref - timedelta(days=(ref.weekday() - 2) % 7)
-    return ref + timedelta(days=14 * ((fecha - ref).days // 14))
+def _lider(base):
+    """Jefe(s) de venta con más servicios en `base`: ([nombres], cantidad) o None."""
+    if base.empty:
+        return None
+    jefes = _unificar_nombres(base["Jefe_de_Venta"])
+    cuenta = jefes[jefes != ""].value_counts()
+    if cuenta.empty:
+        return None
+    mayor = int(cuenta.iloc[0])
+    return sorted(cuenta[cuenta == mayor].index.tolist(), key=_clave), mayor
 
 
-def _nombres_unicos(serie):
-    """Un solo nombre por chofer aunque lo hayan escrito con otras mayúsculas o espacios."""
-    limpio = serie.fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
-    limpio = limpio.where(~limpio.str.lower().isin(["", "nan", "none"]), "")
-    mejor = {}
-    for nombre, veces in limpio[limpio != ""].value_counts().items():
-        mejor.setdefault(nombre.casefold(), nombre)
-    return limpio.map(lambda v: mejor.get(v.casefold(), v) if v else "")
-
-
-# ---------------------------------------------------------------- cálculo
-def calcular_resumen(df, fecha, ref_catorcena=REFERENCIA_CATORCENA_DEFECTO):
-    d = _clasificar(df)
+def calcular_resumen(df, fecha, canal="Tradicional"):
+    d = df.copy()
+    d = d[d["Canal"].map(_clave) == _clave(canal)]          # regla de oro: solo el canal indicado
+    d = _clasificar(d)
     hoy = pd.Timestamp(fecha)
     dia = d[d["_f"] == hoy]
-    ayer = d[d["_f"] == hoy - pd.Timedelta(days=1)]
 
     def contar(base, tipo, col):
         return int(base[(base["_tipo"] == tipo) & base[col]].shape[0])
 
-    r = {"fecha": fecha, "programadas": int(len(dia))}
+    r = {"fecha": fecha, "canal": canal, "programadas": int(len(dia))}
     for tipo, clave in (("Entregas", "ent"), ("Levantamientos", "lev")):
         r[f"{clave}_conc"] = contar(dia, tipo, "_completada")
         r[f"{clave}_canc"] = contar(dia, tipo, "_cancelada")
         r[f"{clave}_pend"] = contar(dia, tipo, "_pendiente")
     r["otros_conc"] = int(dia[dia["_tipo"].isin(["Reubicaciones", "Documentales"]) & dia["_completada"]].shape[0])
-    r["conc"] = int(dia["_completada"].sum())
-    r["canc"] = int(dia["_cancelada"].sum())
-    r["pend"] = int(dia["_pendiente"].sum())
-    base_cumpl = r["programadas"] - r["canc"]
-    r["cumplimiento"] = round(r["conc"] / base_cumpl * 100) if base_cumpl > 0 else None
-    r["base_cumpl"] = base_cumpl
-    r["conc_ayer"] = int(ayer["_completada"].sum())
-    r["dif_ayer"] = r["conc"] - r["conc_ayer"]
-    ini = inicio_catorcena(fecha, ref_catorcena)
-    fin = ini + timedelta(days=13)
-    cat = d[(d["_f"] >= pd.Timestamp(ini)) & (d["_f"] <= pd.Timestamp(fin))]
-    r["cat_ini"], r["cat_fin"] = ini, fin
-    r["cat_conc"] = int(cat["_completada"].sum())
-    r["cat_total"] = int(len(cat))
-    r["atrasadas"] = int((d["_pendiente"] & (d["_f"] < hoy)).sum())
-    ch = _nombres_unicos(dia["Ruta"]) if len(dia) else pd.Series(dtype=str)
+    r["conc"], r["canc"], r["pend"] = int(dia["_completada"].sum()), int(dia["_cancelada"].sum()), int(dia["_pendiente"].sum())
+    r["base_cumpl"] = r["programadas"] - r["canc"]
+    r["cumplimiento"] = round(r["conc"] / r["base_cumpl"] * 100) if r["base_cumpl"] > 0 else None
+    # pendientes cuya fecha ya pasó, separadas por tipo
+    atras = d[d["_pendiente"] & (d["_f"] < hoy)]
+    r["atr_ent"] = int((atras["_tipo"] == "Entregas").sum())
+    r["atr_lev"] = int((atras["_tipo"] == "Levantamientos").sum())
+    # choferes del día
+    ch = _unificar_nombres(dia["Ruta"]) if len(dia) else pd.Series(dtype=str)
     top = dia[dia["_completada"] & (ch != "")].assign(_ch=ch).groupby("_ch").size().sort_values(ascending=False) if len(dia) else pd.Series(dtype=int)
     r["top_choferes"] = [(n, int(v)) for n, v in top.head(3).items()]
+    # acumulado del mes actual (del día 1 a la fecha del resumen)
+    mes = d[(d["_f"] >= pd.Timestamp(date(fecha.year, fecha.month, 1))) & (d["_f"] <= hoy)]
+    mes_ent = mes[(mes["_tipo"] == "Entregas") & mes["_completada"]]
+    mes_lev = mes[(mes["_tipo"] == "Levantamientos") & mes["_completada"]]
+    r["mes_nombre"] = f"{MESES[fecha.month - 1]} {fecha.year}"
+    r["mes_ent_total"], r["mes_lev_total"] = int(len(mes_ent)), int(len(mes_lev))
+    r["lider_ent"], r["lider_lev"] = _lider(mes_ent), _lider(mes_lev)
+    # equipos entregados en el mes por modelo y año del equipo
+    filas = []
+    if not mes_ent.empty:
+        t = pd.DataFrame({"Modelo": mes_ent["Modelo"].map(_limpio).replace("", "Sin modelo"), "Año": mes_ent["Año"].map(_anio)})
+        t["_k"] = t["Modelo"].map(_clave)
+        nombre_modelo = {k: g["Modelo"].value_counts().index[0] for k, g in t.groupby("_k")}
+        g = t.groupby(["_k", "Año"]).size().reset_index(name="Equipos")
+        g["Modelo"] = g["_k"].map(nombre_modelo)
+        g = g.sort_values(["Equipos", "Modelo", "Año"], ascending=[False, True, True])
+        filas = [(row.Modelo, row.Año, int(row.Equipos)) for row in g.itertuples()]
+    if len(filas) > MAX_FILAS_TABLA:
+        resto = sum(f[2] for f in filas[MAX_FILAS_TABLA:])
+        filas = filas[:MAX_FILAS_TABLA] + [("Otros modelos", "", resto)]
+    r["tabla_modelos"] = filas
     return r
 
 
-# ---------------------------------------------------------------- mensajes
+# ---------------------------------------------------------------- mensaje
 def _fecha_larga(f):
     return f"{DIAS[f.weekday()]} {f:%d/%m/%Y}"
 
@@ -129,73 +170,97 @@ def _servicios(n):
     return f"{n} servicio" + ("" if n == 1 else "s")
 
 
-def valores_plantilla(r):
-    """12 textos cortos, sin saltos de línea (las plantillas de WhatsApp no los permiten en las variables)."""
-    cumpl = f"{r['cumplimiento']}% ({r['conc']} de {r['base_cumpl']} programadas)" if r["cumplimiento"] is not None else "sin servicios programados"
-    if r["conc_ayer"] or r["conc"]:
-        signo = "+" if r["dif_ayer"] > 0 else ""
-        ayer = f"{signo}{r['dif_ayer']} (ayer {r['conc_ayer']} concretadas)"
-    else:
-        ayer = "sin servicios ayer ni hoy"
-    cat = f"{r['cat_conc']} de {r['cat_total']} servicios ({r['cat_ini']:%d/%m} al {r['cat_fin']:%d/%m})"
-    mejor = f"{r['top_choferes'][0][0]} ({_servicios(r['top_choferes'][0][1])})" if r["top_choferes"] else "sin datos"
-    vals = [_fecha_larga(r["fecha"]), r["ent_conc"], r["ent_canc"], r["ent_pend"], r["lev_conc"], r["lev_canc"], r["lev_pend"],
-            cumpl, ayer, cat, r["atrasadas"], mejor]
-    return [re.sub(r"\s+", " ", str(v)).strip() for v in vals]
+def _cumplimiento(r):
+    return f"{r['cumplimiento']}% ({r['conc']} de {r['base_cumpl']} programadas)" if r["cumplimiento"] is not None else "sin servicios programados"
 
 
-def texto_libre(r):
-    v = valores_plantilla(r)
-    lineas = [
-        f"📊 *Resumen diario de Comodatos*", f"📅 {v[0]}", "",
-        "📦 *ENTREGAS*", f"✅ Concretadas: {v[1]}", f"❌ Canceladas: {v[2]}", f"⏳ Pendientes: {v[3]}", "",
-        "🔄 *LEVANTAMIENTOS*", f"✅ Concretados: {v[4]}", f"❌ Cancelados: {v[5]}", f"⏳ Pendientes: {v[6]}",
-    ]
+def _lider_texto(lid):
+    if not lid:
+        return "sin datos"
+    nombres, n = lid
+    return f"{' / '.join(nombres)} ({n})"
+
+
+def asunto_correo(r):
+    return f"Resumen diario de Comodatos · Canal {r['canal']} · {_fecha_larga(r['fecha'])}"
+
+
+def texto_correo(r):
+    L = [f"Resumen diario de Comodatos · Canal {r['canal']}", _fecha_larga(r["fecha"]), "",
+         "ENTREGAS DEL DÍA", f"  Concretadas: {r['ent_conc']}", f"  Canceladas: {r['ent_canc']}", f"  Pendientes: {r['ent_pend']}", "",
+         "LEVANTAMIENTOS DEL DÍA", f"  Concretados: {r['lev_conc']}", f"  Cancelados: {r['lev_canc']}", f"  Pendientes: {r['lev_pend']}", ""]
     if r["otros_conc"]:
-        lineas += ["", f"🔁 Reubicaciones y documentales concretados: {r['otros_conc']}"]
-    lineas += ["", f"📈 *Cumplimiento del día:* {v[7]}", f"↕️ *Contra ayer:* {v[8]}", f"🗓️ *Catorcena en curso:* {v[9]}",
-               f"⚠️ *Pendientes atrasadas:* {v[10]}"]
+        L += [f"Reubicaciones y documentales concretados: {r['otros_conc']}", ""]
+    L += [f"Cumplimiento del día: {_cumplimiento(r)}",
+          f"Pendientes atrasadas: {r['atr_ent']} por entregar · {r['atr_lev']} por levantar", "",
+          f"ACUMULADO DE {r['mes_nombre'].upper()}",
+          f"  Jefe de venta con más entregas: {_lider_texto(r['lider_ent'])}",
+          f"  Jefe de venta con más levantamientos: {_lider_texto(r['lider_lev'])}",
+          f"  Equipos entregados en el mes: {r['mes_ent_total']}   |   Equipos levantados en el mes: {r['mes_lev_total']}", ""]
+    if r["tabla_modelos"]:
+        ancho = max(len(f[0]) for f in r["tabla_modelos"] + [("Modelo", "", 0)])
+        L += ["  Entregas del mes por modelo y año del equipo:", f"  {'Modelo'.ljust(ancho)}  {'Año'.ljust(6)}  Equipos"]
+        L += [f"  {m.ljust(ancho)}  {a.ljust(6)}  {n}" for m, a, n in r["tabla_modelos"]]
+        L += [f"  {'TOTAL'.ljust(ancho)}  {''.ljust(6)}  {r['mes_ent_total']}", ""]
     if r["top_choferes"]:
-        lineas += ["", "🏆 *Choferes del día*"] + [f"{i}. {n}: {_servicios(c)}" for i, (n, c) in enumerate(r["top_choferes"], 1)]
-    lineas += ["", "Mensaje automático de la app de Comodatos."]
-    return "\n".join(lineas)
+        L += ["Choferes del día"] + [f"  {i}. {n}: {_servicios(c)}" for i, (n, c) in enumerate(r["top_choferes"], 1)] + [""]
+    L += [f"Solo incluye datos del canal {r['canal']}. Mensaje automático de la app de Comodatos."]
+    return "\n".join(L)
 
 
-# ---------------------------------------------------------------- envío
-def normalizar_destino(numero):
-    digitos = re.sub(r"\D", "", str(numero))
-    if len(digitos) == 10:
-        digitos = "52" + digitos
-    if len(digitos) < 11:
-        raise ValueError("WHATSAPP_DESTINO no parece un número válido (usa 10 dígitos o con lada).")
-    return digitos
+def html_correo(r):
+    e = _html.escape
 
+    def tarjeta(titulo, conc, canc, pend, color):
+        return (f'<td width="50%" valign="top" style="padding:6px;">'
+                f'<table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #E5E7EB;border-radius:10px;border-top:4px solid {color};">'
+                f'<tr><td style="padding:12px 14px;font-weight:700;color:#111827;font-size:15px;">{e(titulo)}</td></tr>'
+                f'<tr><td style="padding:0 14px 12px 14px;font-size:14px;color:#374151;line-height:1.9;">'
+                f'<span style="color:#15803D;">✅ Concretadas:</span> <b style="font-size:18px;color:#111827;">{conc}</b><br>'
+                f'<span style="color:#B91C1C;">❌ Canceladas:</span> <b style="font-size:18px;color:#111827;">{canc}</b><br>'
+                f'<span style="color:#B45309;">⏳ Pendientes:</span> <b style="font-size:18px;color:#111827;">{pend}</b>'
+                f'</td></tr></table></td>')
 
-def enviar_meta(r, destino, http):
-    token, phone_id = os.environ["WHATSAPP_TOKEN"], os.environ["WHATSAPP_PHONE_ID"]
-    cuerpo = {
-        "messaging_product": "whatsapp", "to": destino, "type": "template",
-        "template": {"name": os.environ.get("WHATSAPP_PLANTILLA", "resumen_diario_comodatos"),
-                     "language": {"code": os.environ.get("WHATSAPP_IDIOMA", "es_MX")},
-                     "components": [{"type": "body", "parameters": [{"type": "text", "text": t} for t in valores_plantilla(r)]}]},
-    }
-    return http.post(f"https://graph.facebook.com/v21.0/{phone_id}/messages", json=cuerpo,
-                     headers={"Authorization": f"Bearer {token}"}, timeout=30)
+    def fila(etiqueta, valor):
+        return (f'<tr><td style="padding:8px 14px;border-bottom:1px solid #F3F4F6;color:#6B7280;font-size:13px;">{e(etiqueta)}</td>'
+                f'<td style="padding:8px 14px;border-bottom:1px solid #F3F4F6;color:#111827;font-size:14px;font-weight:600;" align="right">{e(str(valor))}</td></tr>')
 
-
-def enviar_twilio(r, destino, http):
-    sid, token = os.environ["TWILIO_ACCOUNT_SID"], os.environ["TWILIO_AUTH_TOKEN"]
-    datos = {"From": os.environ["TWILIO_FROM"], "To": f"whatsapp:+{destino}"}
-    content_sid = os.environ.get("TWILIO_CONTENT_SID", "").strip()
-    if content_sid:
-        datos["ContentSid"] = content_sid
-        datos["ContentVariables"] = json.dumps({str(i): t for i, t in enumerate(valores_plantilla(r), 1)}, ensure_ascii=False)
+    otros = (f'<p style="margin:10px 6px 0 6px;color:#374151;font-size:13px;">🔁 Reubicaciones y documentales concretados: <b>{r["otros_conc"]}</b></p>' if r["otros_conc"] else "")
+    celda = 'style="padding:7px 12px;border-bottom:1px solid #F3F4F6;font-size:13px;color:#111827;"'
+    cabeza = 'style="padding:8px 12px;background:#FFF1E6;color:#9A3412;font-size:12px;text-align:{a};"'
+    if r["tabla_modelos"]:
+        filas = "".join(f'<tr><td {celda}>{e(m)}</td><td {celda}>{e(a) if a else "&nbsp;"}</td><td {celda} align="right"><b>{n}</b></td></tr>' for m, a, n in r["tabla_modelos"])
+        tabla = (f'<table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #E5E7EB;border-radius:10px;margin-top:8px;">'
+                 f'<tr><td {cabeza.format(a="left")}>Modelo</td><td {cabeza.format(a="left")}>Año del equipo</td><td {cabeza.format(a="right")}>Equipos</td></tr>{filas}'
+                 f'<tr><td {celda}><b>Total</b></td><td {celda}>&nbsp;</td><td {celda} align="right"><b>{r["mes_ent_total"]}</b></td></tr></table>')
     else:
-        datos["Body"] = texto_libre(r)
-    return http.post(f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json", data=datos, auth=(sid, token), timeout=30)
+        tabla = '<p style="margin:8px 0 0 0;color:#6B7280;font-size:13px;">Todavía no hay entregas concretadas en el mes.</p>'
+    choferes = "".join(f"<li>{e(n)}: {e(_servicios(c))}</li>" for n, c in r["top_choferes"])
+    return f"""<!DOCTYPE html><html><body style="margin:0;padding:0;background:#F3F4F6;font-family:Segoe UI,Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:16px;">
+<table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;background:#FFFFFF;border-radius:12px;overflow:hidden;">
+<tr><td style="background:#D95F00;padding:18px 20px;color:#FFFFFF;">
+<div style="font-size:20px;font-weight:700;">📊 Resumen diario de Comodatos</div>
+<div style="font-size:14px;opacity:.95;margin-top:4px;">Canal {e(r["canal"])} · 📅 {e(_fecha_larga(r["fecha"]))}</div></td></tr>
+<tr><td style="padding:14px 10px 4px 10px;"><table width="100%" cellpadding="0" cellspacing="0"><tr>
+{tarjeta("📦 Entregas del día", r["ent_conc"], r["ent_canc"], r["ent_pend"], "#D95F00")}
+{tarjeta("🔄 Levantamientos del día", r["lev_conc"], r["lev_canc"], r["lev_pend"], "#2563EB")}
+</tr></table>{otros}</td></tr>
+<tr><td style="padding:10px 10px 4px 10px;"><table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #E5E7EB;border-radius:10px;">
+{fila("📈 Cumplimiento del día", _cumplimiento(r))}{fila("⚠️ Pendientes atrasadas", f"{r['atr_ent']} por entregar · {r['atr_lev']} por levantar")}
+</table></td></tr>
+<tr><td style="padding:14px 16px 4px 16px;"><div style="font-weight:700;color:#111827;font-size:15px;">🗓️ Acumulado de {e(r["mes_nombre"])}</div></td></tr>
+<tr><td style="padding:6px 10px 4px 10px;"><table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #E5E7EB;border-radius:10px;">
+{fila("🥇 Jefe de venta con más entregas", _lider_texto(r["lider_ent"]))}{fila("🥇 Jefe de venta con más levantamientos", _lider_texto(r["lider_lev"]))}
+{fila("📦 Equipos entregados en el mes", r["mes_ent_total"])}{fila("🔄 Equipos levantados en el mes", r["mes_lev_total"])}
+</table></td></tr>
+<tr><td style="padding:8px 16px 4px 16px;"><div style="font-weight:700;color:#111827;font-size:14px;">Entregas del mes por modelo y año del equipo</div>{tabla}</td></tr>
+{f'<tr><td style="padding:14px 20px 0 20px;"><div style="font-weight:700;color:#111827;font-size:14px;">🏆 Choferes del día</div><ul style="margin:6px 0 0 18px;padding:0;color:#374151;font-size:14px;line-height:1.7;">{choferes}</ul></td></tr>' if choferes else ""}
+<tr><td style="padding:16px 20px;color:#9CA3AF;font-size:12px;">Solo incluye datos del canal {e(r["canal"])}. Cumplimiento = concretadas ÷ (programadas − canceladas). Mensaje automático de la app de Comodatos.</td></tr>
+</table></td></tr></table></body></html>"""
 
 
-# ---------------------------------------------------------------- varios destinatarios
+# ---------------------------------------------------------------- destinatarios y correo
 def enmascarar_correo(c):
     """ana.perez@empresa.com -> a***@empresa.com (para no mostrar direcciones completas en los registros)."""
     usuario, _, dominio = str(c).partition("@")
@@ -213,72 +278,12 @@ def lista_valores(texto):
     return res
 
 
-def enviar_whatsapp_a_todos(r, destinos, proveedor, http):
-    """Envía a cada número; si uno falla, sigue con los demás. Devuelve la lista de errores."""
-    errores = []
-    for crudo in destinos:
-        try:
-            num = normalizar_destino(crudo)
-            resp = enviar_twilio(r, num, http) if proveedor == "twilio" else enviar_meta(r, num, http)
-            if resp.status_code >= 300:
-                errores.append(f"WhatsApp ...{num[-4:]}: HTTP {resp.status_code} {resp.text[:200]}")
-            else:
-                print(f"WhatsApp ...{num[-4:]}: enviado (HTTP {resp.status_code})")
-        except Exception as e:
-            errores.append(f"WhatsApp {str(crudo)[-4:]}: {type(e).__name__}: {e}")
-    return errores
-
-
-# ---------------------------------------------------------------- correo
-def asunto_correo(r):
-    return f"Resumen diario de Comodatos · {_fecha_larga(r['fecha'])}"
-
-
-def html_correo(r):
-    e = _html.escape
-    v = valores_plantilla(r)
-
-    def tarjeta(titulo, conc, canc, pend, color):
-        return (f'<td width="50%" valign="top" style="padding:6px;">'
-                f'<table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #E5E7EB;border-radius:10px;border-top:4px solid {color};">'
-                f'<tr><td style="padding:12px 14px;font-weight:700;color:#111827;font-size:15px;">{e(titulo)}</td></tr>'
-                f'<tr><td style="padding:0 14px 12px 14px;font-size:14px;color:#374151;line-height:1.9;">'
-                f'<span style="color:#15803D;">✅ Concretadas:</span> <b style="font-size:18px;color:#111827;">{conc}</b><br>'
-                f'<span style="color:#B91C1C;">❌ Canceladas:</span> <b style="font-size:18px;color:#111827;">{canc}</b><br>'
-                f'<span style="color:#B45309;">⏳ Pendientes:</span> <b style="font-size:18px;color:#111827;">{pend}</b>'
-                f'</td></tr></table></td>')
-
-    def fila(etiqueta, valor):
-        return (f'<tr><td style="padding:8px 14px;border-bottom:1px solid #F3F4F6;color:#6B7280;font-size:13px;">{e(etiqueta)}</td>'
-                f'<td style="padding:8px 14px;border-bottom:1px solid #F3F4F6;color:#111827;font-size:14px;font-weight:600;" align="right">{e(str(valor))}</td></tr>')
-
-    choferes = "".join(f"<li>{e(n)}: {e(_servicios(c))}</li>" for n, c in r["top_choferes"])
-    otros = (f'<p style="margin:10px 6px 0 6px;color:#374151;font-size:13px;">🔁 Reubicaciones y documentales concretados: <b>{r["otros_conc"]}</b></p>'
-             if r["otros_conc"] else "")
-    return f"""<!DOCTYPE html><html><body style="margin:0;padding:0;background:#F3F4F6;font-family:Segoe UI,Arial,sans-serif;">
-<table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:16px;">
-<table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;background:#FFFFFF;border-radius:12px;overflow:hidden;">
-<tr><td style="background:#D95F00;padding:18px 20px;color:#FFFFFF;">
-<div style="font-size:20px;font-weight:700;">📊 Resumen diario de Comodatos</div>
-<div style="font-size:14px;opacity:.95;margin-top:4px;">📅 {e(v[0])}</div></td></tr>
-<tr><td style="padding:14px 10px 4px 10px;"><table width="100%" cellpadding="0" cellspacing="0"><tr>
-{tarjeta("📦 Entregas", r["ent_conc"], r["ent_canc"], r["ent_pend"], "#D95F00")}
-{tarjeta("🔄 Levantamientos", r["lev_conc"], r["lev_canc"], r["lev_pend"], "#2563EB")}
-</tr></table>{otros}</td></tr>
-<tr><td style="padding:10px 10px 4px 10px;"><table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #E5E7EB;border-radius:10px;">
-{fila("📈 Cumplimiento del día", v[7])}{fila("↕️ Contra ayer", v[8])}{fila("🗓️ Catorcena en curso", v[9])}{fila("⚠️ Pendientes atrasadas", v[10])}
-</table></td></tr>
-{f'<tr><td style="padding:10px 20px 0 20px;"><div style="font-weight:700;color:#111827;font-size:14px;">🏆 Choferes del día</div><ul style="margin:6px 0 0 18px;padding:0;color:#374151;font-size:14px;line-height:1.7;">{choferes}</ul></td></tr>' if choferes else ""}
-<tr><td style="padding:16px 20px;color:#9CA3AF;font-size:12px;">Cumplimiento = concretadas ÷ (programadas − canceladas). Mensaje automático de la app de Comodatos.</td></tr>
-</table></td></tr></table></body></html>"""
-
-
 def construir_correo(r, remitente, destinatario):
     msg = EmailMessage()
     msg["Subject"] = asunto_correo(r)
     msg["From"] = remitente
     msg["To"] = destinatario
-    msg.set_content(texto_libre(r).replace("*", ""))
+    msg.set_content(texto_correo(r))
     msg.add_alternative(html_correo(r), subtype="html")
     return msg
 
@@ -297,8 +302,13 @@ def modo_seguridad(puerto, texto=""):
     return "ssl" if int(puerto) == 465 else "starttls"
 
 
-def _conectar_smtp(host, puerto, modo, usuario, clave):  # noqa: C901
-    """Abre la conexión y devuelve (servidor, etapa_en_la_que_falló_o_None)."""
+class _ErrorSMTP(Exception):
+    def __init__(self, etapa, original, extra=""):
+        super().__init__(f"{etapa}: {type(original).__name__}: {str(original)[:150]}{extra}")
+        self.etapa, self.original = etapa, original
+
+
+def _conectar_smtp(host, puerto, modo, usuario, clave):
     etapa = "conectando con el servidor"
     srv = None
     try:
@@ -310,26 +320,20 @@ def _conectar_smtp(host, puerto, modo, usuario, clave):  # noqa: C901
             etapa = "iniciando sesión (usuario y contraseña)"
             srv.ehlo_or_helo_if_needed()
             srv.login(usuario, clave)
-        return srv, None
+        return srv
     except Exception as e:
-        if srv is not None:
-            try:
-                srv.close()
-            except Exception:
-                pass
         extra = ""
         if etapa.startswith("iniciando sesión"):
             anuncia = (getattr(srv, "esmtp_features", {}) or {}).get("auth", "ninguna") if srv is not None else "?"
             extra = (f" [diagnóstico: el servidor anuncia autenticación «{anuncia}»; usuario con @: {'sí' if '@' in usuario else 'NO'}; "
                      f"dominio del usuario: {usuario.split('@')[-1] if '@' in usuario else '-'}; contraseña de {len(clave)} caracteres"
                      f"{' con espacios' if ' ' in clave else ''}]")
+        if srv is not None:
+            try:
+                srv.close()
+            except Exception:
+                pass
         raise _ErrorSMTP(etapa, e, extra)
-
-
-class _ErrorSMTP(Exception):
-    def __init__(self, etapa, original, extra=""):
-        super().__init__(f"{etapa}: {type(original).__name__}: {str(original)[:150]}{extra}")
-        self.etapa, self.original = etapa, original
 
 
 def enviar_correos(r, destinos, config=None):
@@ -347,14 +351,14 @@ def enviar_correos(r, destinos, config=None):
     srv, fallos = None, []
     for m in intentos:
         try:
-            srv, _ = _conectar_smtp(host, puerto, m, usuario, clave)
+            srv = _conectar_smtp(host, puerto, m, usuario, clave)
             if fallos:
                 print(f"Se conectó usando el modo «{m}» (el modo «{intentos[0]}» no funcionó).")
             break
         except _ErrorSMTP as e:
             fallos.append(f"modo {m}: {e}")
             if isinstance(e.original, smtplib.SMTPAuthenticationError):
-                break   # el usuario o la contraseña son incorrectos: otro modo no lo arregla
+                break   # usuario o contraseña incorrectos: otro modo no lo arregla
     if srv is None:
         return [f"Correo (conexión a {host}:{puerto}): " + " | ".join(fallos)]
     errores = []
@@ -393,21 +397,15 @@ def leer_datos(url):
             u = "postgresql+psycopg2://" + u[len(pref):]
             break
     eng = create_engine(u, pool_pre_ping=True)
-    cols = ", ".join(f'"{c}"' for c in ("Fecha_Entregado", "Status", "Proyecto", "Movimiento", "Ruta"))
+    cols = ", ".join(f'"{c}"' for c in ("Fecha_Entregado", "Status", "Proyecto", "Movimiento", "Ruta", "Canal", "Jefe_de_Venta", "Modelo", "Año"))
     with eng.connect() as con:
-        df = pd.read_sql(text(f"SELECT {cols} FROM solicitudes"), con)
-        try:
-            ref = con.execute(text("SELECT \"Valor\" FROM configuracion WHERE \"Clave\" = 'catorcena_referencia' ORDER BY id DESC LIMIT 1")).scalar()
-            ref = datetime.strptime(str(ref), "%Y-%m-%d").date()
-        except Exception:
-            ref = REFERENCIA_CATORCENA_DEFECTO
-    return df, ref
+        return pd.read_sql(text(f"SELECT {cols} FROM solicitudes"), con)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fecha", help="AAAA-MM-DD (por defecto hoy, hora de Cancún)")
-    ap.add_argument("--probar", action="store_true", help="solo muestra el mensaje")
+    ap.add_argument("--probar", action="store_true", help="solo muestra el resumen")
     args = ap.parse_args()
     url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
@@ -417,35 +415,26 @@ def main():
     else:
         from datetime import timezone
         fecha = (datetime.now(timezone.utc) - timedelta(hours=5)).date()   # hora de Cancún (UTC-5, sin horario de verano)
-    df, ref = leer_datos(url)
-    r = calcular_resumen(df, fecha, ref)
-    print(texto_libre(r))
-    destinos_wa = lista_valores(os.environ.get("WHATSAPP_DESTINO", ""))
-    destinos_mail = lista_valores(os.environ.get("EMAIL_DESTINOS", ""))
+    canal = os.environ.get("CANAL", "").strip() or "Tradicional"
+    r = calcular_resumen(leer_datos(url), fecha, canal)
+    print(texto_correo(r))
+    destinos = lista_valores(os.environ.get("EMAIL_DESTINOS", ""))
     if args.probar:
         print(f"\nAsunto del correo: {asunto_correo(r)}")
         with open("resumen_preview.html", "w", encoding="utf-8") as f:
             f.write(html_correo(r))
         print("Vista previa del correo guardada en resumen_preview.html")
-        print(f"Destinos de correo configurados: {len(destinos_mail)}" + (": " + ", ".join(enmascarar_correo(c) for c in destinos_mail) if destinos_mail else " (el secreto EMAIL_DESTINOS está vacío o no existe)"))
-        if destinos_wa:
-            print(f"Destinos de WhatsApp configurados: {len(destinos_wa)}")
+        print(f"Destinos de correo configurados: {len(destinos)}" + (": " + ", ".join(enmascarar_correo(c) for c in destinos) if destinos else " (el secreto EMAIL_DESTINOS está vacío o no existe)"))
         if r["programadas"] == 0:
-            print("Ese día no hubo servicios programados: en un envío real no se mandaría nada.")
+            print("Ese día el canal no tuvo servicios programados: en un envío real no se mandaría nada.")
         print("\n(Modo prueba: no se envió nada.)")
         return
     if r["programadas"] == 0 and os.environ.get("SALTAR_SIN_SERVICIOS", "true").lower() != "false":
-        print("\nNo hubo servicios programados ese día: no se envía mensaje.")
+        print("\nNo hubo servicios programados ese día en el canal: no se envía correo.")
         return
-    if not destinos_wa and not destinos_mail:
-        sys.exit("ERROR: no hay destinos. Configura WHATSAPP_DESTINO y/o EMAIL_DESTINOS.")
-    errores = []
-    if destinos_wa:
-        import requests
-        proveedor = os.environ.get("WHATSAPP_PROVIDER", "meta").strip().lower() or "meta"
-        errores += enviar_whatsapp_a_todos(r, destinos_wa, proveedor, requests)
-    if destinos_mail:
-        errores += enviar_correos(r, destinos_mail)
+    if not destinos:
+        sys.exit("ERROR: no hay destinatarios. Configura el secreto EMAIL_DESTINOS.")
+    errores = enviar_correos(r, destinos)
     if errores:
         sys.exit("ATENCIÓN, hubo errores:\n- " + "\n- ".join(errores))
 
