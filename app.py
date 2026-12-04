@@ -518,6 +518,25 @@ st.markdown("""
     }
     .page-hero .ph-date.old { background: rgba(127, 29, 29, 0.55); border: 1px solid #FCA5A5; }
 
+
+    /* Barra lateral: mensajes legibles y botón del "ojito" de la contraseña bien visible */
+    .alerta-lateral { padding: 9px 12px; border-radius: 8px; font-size: 0.88rem; font-weight: 600; line-height: 1.35; margin: 6px 0; }
+    [data-testid="stSidebar"] [data-testid="stAlert"] { background: #FFF7ED !important; border: 1px solid #FDBA74 !important; }
+    [data-testid="stSidebar"] [data-testid="stAlert"] *, [data-testid="stSidebar"] [data-testid="stAlert"] p,
+    [data-testid="stSidebar"] [data-testid="stAlert"] span { color: #1F2937 !important; background: transparent !important; }
+    [data-testid="stSidebar"] [data-baseweb="input"] button,
+    [data-testid="stSidebar"] [data-testid="stTextInputRootElement"] button,
+    [data-testid="stSidebar"] button[aria-label*="assword"],
+    [data-testid="stSidebar"] button[title*="assword"] {
+        background: #FFE6CC !important; border: 1px solid #F3D3B0 !important; border-radius: 6px !important;
+        min-width: 36px !important; min-height: 36px !important; margin: 2px !important; opacity: 1 !important; }
+    [data-testid="stSidebar"] [data-baseweb="input"] button *,
+    [data-testid="stSidebar"] [data-testid="stTextInputRootElement"] button *,
+    [data-testid="stSidebar"] button[aria-label*="assword"] *,
+    [data-testid="stSidebar"] button[title*="assword"] * { color: #7C2D12 !important; opacity: 1 !important; }
+    [data-testid="stSidebar"] [data-baseweb="input"] button svg,
+    [data-testid="stSidebar"] [data-testid="stTextInputRootElement"] button svg { width: 20px !important; height: 20px !important; }
+
     /* Celular: banners compactos y botones fáciles de tocar */
     @media (max-width: 640px) {
         .page-hero { padding: 16px 18px; border-radius: 12px; flex-direction: column; align-items: flex-start; gap: 10px; }
@@ -874,6 +893,15 @@ def aviso_series_pendientes(df_sol, series):
             avisos.append(f"la serie {ser} ya tiene una solicitud pendiente ({r.get('Movimiento', '')} · CUC {r.get('CUC', '')} · {r.get('Cliente', '')})")
     return ("Atención: " + "; ".join(avisos) + ".") if avisos else None
 
+def alerta_lateral(tipo, texto, barra=False):
+    """Mensaje de la barra lateral con colores propios (texto oscuro sobre fondo claro) para que siempre se lea."""
+    fondo, color, borde = {"error": ("#FEE2E2", "#7F1D1D", "#F87171"), "ok": ("#DCFCE7", "#14532D", "#4ADE80"),
+                           "aviso": ("#FEF3C7", "#78350F", "#FBBF24")}.get(tipo, ("#FEF3C7", "#78350F", "#FBBF24"))
+    html = (f'<div class="alerta-lateral" style="background:{fondo} !important;color:{color} !important;border:1px solid {borde};">'
+            f'{_html.escape(str(texto))}</div>')
+    (st.sidebar if barra else st).markdown(html, unsafe_allow_html=True)
+
+
 def render_banner(icono, titulo, subtitulo=""):
     """Banner naranja de encabezado de cada apartado, con la fecha de la información a la derecha."""
     sub = f"<p>{subtitulo}</p>" if subtitulo else ""
@@ -1063,7 +1091,7 @@ def _estilo_grafica(fig, titulo=None, alto=360):
     return fig
 
 
-COLOR_BARRA = "#2FA8F5"   # azul cielo, alegre a la vista (reemplaza al azul oscuro #003B5C en las barras)
+COLOR_BARRA = "#1F2937"   # azul oscuro, el mismo tono del recuadro de saludo del chofer
 
 def grafica_estadia(df, eje, titulo, umbral=None):
     umbral = UMBRAL_ALERTA_DIAS if umbral is None else umbral
@@ -1140,7 +1168,7 @@ def grafica_antiguedad(df, titulo="Antigüedad sin movimiento"):
     valores = [int(dias.between(0, 15).sum()), int(dias.between(16, 30).sum()),
                int(dias.between(31, u).sum()), int((dias > u).sum())]
     fig = go.Figure(go.Bar(
-        x=etiquetas, y=valores, marker_color=[COLOR_BARRA, '#8FD0FA', '#F59E0B', '#DC2626'],
+        x=etiquetas, y=valores, marker_color=[COLOR_BARRA, '#475569', '#F59E0B', '#DC2626'],
         text=valores, textposition='outside', cliponaxis=False,
         hovertemplate="%{x}: %{y} equipos<extra></extra>",
     ))
@@ -2761,7 +2789,7 @@ st.sidebar.markdown("---")
 if ENTORNO == "prueba":
     st.sidebar.markdown('<div class="entorno-prueba">ENTORNO DE PRUEBA<span>Los cambios no afectan los datos reales</span></div>', unsafe_allow_html=True)
 if st.session_state.pop('_sesion_expirada', False):
-    st.sidebar.warning("Tu sesión se cerró por inactividad. Vuelve a ingresar.")
+    alerta_lateral("aviso", "Tu sesión se cerró por inactividad. Vuelve a ingresar.", barra=True)
 
 # --- FILTRO GLOBAL GERENCIAL / OPERATIVO ---
 filtro_global_canal = "Todos"
@@ -2893,9 +2921,9 @@ else:
     
     tipo_acceso = st.sidebar.radio("Tipo de Acceso:", ["Gerencia", "Administrativo", "Chofer en Ruta"], horizontal=True)
     if not USUARIOS_AUTORIZADOS and not CHOFERES_AUTORIZADOS and not GERENTES_AUTORIZADOS:
-        st.sidebar.warning("Credenciales no configuradas. Revise el archivo .streamlit/secrets.toml.")
+        alerta_lateral("aviso", "Credenciales no configuradas. Revise el archivo .streamlit/secrets.toml.", barra=True)
     elif tipo_acceso == "Gerencia" and not GERENTES_AUTORIZADOS:
-        st.sidebar.warning("No hay credenciales de gerencia configuradas. Agrega la sección [usuarios_gerente] en Secrets.")
+        alerta_lateral("aviso", "No hay credenciales de gerencia configuradas. Agrega la sección [usuarios_gerente] en Secrets.", barra=True)
     
     if tipo_acceso == "Gerencia":
         with st.sidebar.form("form_login_gerente"):
@@ -2906,18 +2934,18 @@ else:
             if btn_login_ger:
                 _min_bloq = login_bloqueado("gerente", ger_input)
                 if _min_bloq:
-                    st.error(f"Demasiados intentos fallidos. Intenta de nuevo en {_min_bloq} minuto(s).")
+                    alerta_lateral("error", f"Demasiados intentos fallidos. Intenta de nuevo en {_min_bloq} minuto(s).")
                 elif _credencial_valida(GERENTES_AUTORIZADOS, ger_input, pass_ger):
                     limpiar_fallos("gerente", ger_input)
                     st.session_state['_ultima_actividad'] = time.time()
                     st.session_state['es_gerente'] = True
                     st.session_state['usuario_actual'] = ger_input
-                    st.success("¡Bienvenido a Vista Gerencial!")
+                    alerta_lateral("ok", "¡Bienvenido a Vista Gerencial!")
                     st.rerun()
                 else:
                     registrar_fallo("gerente", ger_input)
                     time.sleep(1)
-                    st.error("Usuario o contraseña de gerencia incorrectos.")
+                    alerta_lateral("error", "Usuario o contraseña de gerencia incorrectos.")
     elif tipo_acceso == "Administrativo":
         with st.sidebar.form("form_login_admin"):
             user_input = st.text_input("Usuario Admin:").strip()
@@ -2927,18 +2955,18 @@ else:
             if btn_login:
                 _min_bloq = login_bloqueado("admin", user_input)
                 if _min_bloq:
-                    st.error(f"Demasiados intentos fallidos. Intenta de nuevo en {_min_bloq} minuto(s).")
+                    alerta_lateral("error", f"Demasiados intentos fallidos. Intenta de nuevo en {_min_bloq} minuto(s).")
                 elif _credencial_valida(USUARIOS_AUTORIZADOS, user_input, pass_input):
                     limpiar_fallos("admin", user_input)
                     st.session_state['_ultima_actividad'] = time.time()
                     st.session_state['autenticado'] = True
                     st.session_state['usuario_actual'] = user_input
-                    st.success("¡Acceso administrativo concedido!")
+                    alerta_lateral("ok", "¡Acceso administrativo concedido!")
                     st.rerun()
                 else:
                     registrar_fallo("admin", user_input)
                     time.sleep(1)
-                    st.error("Usuario o contraseña incorrectos.")
+                    alerta_lateral("error", "Usuario o contraseña incorrectos.")
     else:
         with st.sidebar.form("form_login_chofer"):
             chofer_input = st.text_input("Usuario Chofer:").strip()
@@ -2948,19 +2976,19 @@ else:
             if btn_login_ch:
                 _min_bloq = login_bloqueado("chofer", chofer_input)
                 if _min_bloq:
-                    st.error(f"Demasiados intentos fallidos. Intenta de nuevo en {_min_bloq} minuto(s).")
+                    alerta_lateral("error", f"Demasiados intentos fallidos. Intenta de nuevo en {_min_bloq} minuto(s).")
                 elif _credencial_valida(CHOFERES_AUTORIZADOS, chofer_input, pass_chofer):
                     limpiar_fallos("chofer", chofer_input)
                     st.session_state['_ultima_actividad'] = time.time()
                     st.session_state['es_chofer'] = True
                     st.session_state['nombre_chofer'] = chofer_input
                     st.session_state['usuario_actual'] = f"Chofer ({chofer_input})"
-                    st.success(f"¡Bienvenido, {chofer_input}!")
+                    alerta_lateral("ok", f"¡Bienvenido, {chofer_input}!")
                     st.rerun()
                 else:
                     registrar_fallo("chofer", chofer_input)
                     time.sleep(1)
-                    st.error("Usuario o contraseña de chofer incorrectos.")
+                    alerta_lateral("error", "Usuario o contraseña de chofer incorrectos.")
 
 # Aplicar filtro global de Canal al dataframe de inventario si está activo
 if filtro_global_canal != "Todos" and not df_inv.empty:
